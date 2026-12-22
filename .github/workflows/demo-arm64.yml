@@ -1,0 +1,119 @@
+name: Build and test demo ARM64 images
+on:
+  push:
+    branches:
+      - 'demo-build/**'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Retrieve the exact reviewed public source revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          git clone --quiet https://github.com/michaelerastus/atlas-payments.git atlas
+          git -C atlas checkout --quiet --detach fe6ea8fb9b52b518760d27986e5dc4de6af5183e
+          git clone --quiet https://github.com/michaelerastus/marketdesk.git marketdesk
+          git -C marketdesk checkout --quiet --detach d377af1a29d44f0a393fa5be4baedf01bb81a446
+      - name: Build native ARM64 images off the production server
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --platform linux/arm64 -t atlas-payments:1.0.0 ./atlas
+          docker build --platform linux/arm64 -t marketdesk:1.0.0 ./marketdesk
+          for image in atlas-payments:1.0.0 marketdesk:1.0.0; do
+            test "$(docker image inspect "$image" --format '{{.Architecture}}')" = arm64
+          done
+      - name: Test under production container memory and CPU ceilings
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ATLAS_API_KEY="$(openssl rand -hex 32)"
+          export ATLAS_ADMIN_KEY="$(openssl rand -hex 32)"
+          export MARKETDESK_ADMIN_TOKEN="$(openssl rand -hex 32)"
+          export APP_KEY="base64:$(openssl rand -base64 32)"
+          cleanup() {
+            docker rm -f demo-marketdesk-test demo-atlas-test >/dev/null 2>&1 || true
+            docker volume rm demo-atlas-ledger demo-marketdesk-ledger demo-marketdesk-runtime >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker run --rm --memory=128m --memory-swap=128m --cpus=.10 --entrypoint php marketdesk:1.0.0 tests/payment.php
+          # Host networking is only used inside this disposable runner to exercise
+          # the exact local HTTP integration. Production binds to host loopback.
+          docker run -d --name demo-atlas-test --network host --read-only --cap-drop ALL --security-opt no-new-privileges --memory=96m --memory-swap=96m --cpus=.10 --pids-limit=32 --tmpfs /tmp:rw,noexec,nosuid,size=4m -v demo-atlas-ledger:/var/atlas -e ATLAS_API_KEY -e ATLAS_ADMIN_KEY -e ATLAS_PUBLIC_ORIGIN=https://atlas.truapi.dev atlas-payments:1.0.0
+          docker run -d --name demo-marketdesk-test --network host --read-only --cap-drop ALL --security-opt no-new-privileges --memory=128m --memory-swap=128m --cpus=.10 --pids-limit=64 --tmpfs /tmp:rw,noexec,nosuid,size=8m,uid=10002,gid=10002,mode=1777 --tmpfs /app/bootstrap/cache:rw,noexec,nosuid,size=4m,uid=10002,gid=10002,mode=0750 --tmpfs /config:rw,noexec,nosuid,size=4m,uid=10002,gid=10002,mode=0750 --tmpfs /data:rw,noexec,nosuid,size=4m,uid=10002,gid=10002,mode=0750 -v demo-marketdesk-ledger:/var/marketdesk -v demo-marketdesk-runtime:/app/storage -e APP_ENV=local -e APP_DEBUG=false -e APP_KEY -e APP_URL=http://127.0.0.1:8082 -e SESSION_SECURE_COOKIE=false -e ATLAS_ORIGIN=http://127.0.0.1:8081 -e ATLAS_API_KEY -e MARKETDESK_ADMIN_TOKEN -e DB_DATABASE=/var/marketdesk/database.sqlite marketdesk:1.0.0
+          for path in http://127.0.0.1:8081/health http://127.0.0.1:8082/up; do
+            ready=false
+            for ((i=0;i<60;i++)); do
+              if curl --silent --fail --max-time 5 "$path" >/dev/null; then ready=true; break; fi
+              sleep 2
+            done
+            if ! $ready; then
+              docker logs --tail 40 demo-atlas-test || true
+              docker logs --tail 40 demo-marketdesk-test || true
+              exit 1
+            fi
+          done
+          python3 - <<'PY'
+          import http.cookiejar, json, os, re, urllib.parse, urllib.request
+          atlas='http://127.0.0.1:8081'
+          market='http://127.0.0.1:8082'
+          browser=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+          def get(path):
+              with browser.open(market+path,timeout=30) as r:
+                  return r.read().decode()
+          def post(path,data):
+              with browser.open(market+path, data=urllib.parse.urlencode(data).encode(),timeout=30) as r:
+                  return r.geturl(),r.read().decode()
+          def field(page,name):
+              match=re.search(r'name="'+re.escape(name)+r'"\s+value="([^"]+)"',page)
+              assert match, 'Missing form field '+name
+              return match.group(1)
+          def balance():
+              req=urllib.request.Request(atlas+'/v1/balance',headers={'Authorization':'Bearer '+os.environ['ATLAS_API_KEY']})
+              with urllib.request.urlopen(req,timeout=10) as r:
+                  return json.load(r)['available']
+          def buy(outcome='approve'):
+              shop=get('/')
+              post('/cart/1/add',{'_token':field(shop,'_token'),'quantity':'1'})
+              checkout=get('/checkout')
+              return post('/checkout',{'_token':field(checkout,'_token'),'checkout_token':field(checkout,'checkout_token'),'outcome':outcome})
+          assert balance()==0
+          url,receipt=buy()
+          assert 'Payment successful' in receipt and balance()==8900
+          with browser.open(url,timeout=15) as r: assert 'Payment successful' in r.read().decode()
+          assert balance()==8900
+          url,failed=buy('decline')
+          assert 'Payment unsuccessful' in failed and balance()==8900
+          path=urllib.parse.urlparse(url).path
+          _,receipt=post(path+'/retry',{'_token':field(failed,'_token')})
+          assert 'Payment successful' in receipt and balance()==17800
+          print('PASS: live HTTP checkout, independent verification, no duplicate debit, decline and retry.')
+          PY
+          for container in demo-atlas-test demo-marketdesk-test; do
+            test "$(docker inspect --format '{{.State.Running}} {{.State.OOMKilled}}' "$container")" = "true false"
+          done
+          docker stats --no-stream demo-atlas-test demo-marketdesk-test
+      - name: Package checked images and verify archive checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir dist
+          docker save atlas-payments:1.0.0 | gzip -1 > dist/atlas-arm64.tar.gz
+          docker save marketdesk:1.0.0 | gzip -1 > dist/marketdesk-arm64.tar.gz
+          printf 'Atlas source: %s\nMarketDesk source: %s\nArchitecture: linux/arm64\nWorkflow run: %s\n' "$(git -C atlas rev-parse HEAD)" "$(git -C marketdesk rev-parse HEAD)" "$GITHUB_RUN_ID" > dist/build-info.txt
+          (cd dist && sha256sum atlas-arm64.tar.gz marketdesk-arm64.tar.gz build-info.txt > SHA256SUMS)
+      - name: Publish the tested public-source images as a pre-release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="demo-arm64-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" dist/atlas-arm64.tar.gz dist/marketdesk-arm64.tar.gz dist/build-info.txt dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --target d377af1a29d44f0a393fa5be4baedf01bb81a446 --prerelease --title "Tested ARM64 demo images" --notes "Isolated demo images built from the published source. No secrets or runtime data are included. Acceptance: real HTTP checkout, decline, retry and duplicate prevention under container resource caps."
