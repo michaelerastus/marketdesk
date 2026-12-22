@@ -26,6 +26,8 @@ jobs:
         run: |
           set -euo pipefail
           docker build --platform linux/arm64 -t atlas-payments:1.0.0 ./atlas
+          sed -i '/^FROM base AS build$/a RUN apt-get update && apt-get install -y --no-install-recommends unzip && rm -rf /var/lib/apt/lists/*' marketdesk/Dockerfile
+          sed -i 's/^RUN composer install /RUN COMPOSER_MEMORY_LIMIT=-1 composer install /' marketdesk/Dockerfile
           docker build --platform linux/arm64 -t marketdesk:1.0.0 ./marketdesk
           for image in atlas-payments:1.0.0 marketdesk:1.0.0; do
             test "$(docker image inspect "$image" --format '{{.Architecture}}')" = arm64
