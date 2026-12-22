@@ -1,0 +1,49 @@
+name: marketdesk
+services:
+  marketdesk:
+    image: marketdesk:1.0.0
+    build: .
+    pull_policy: never
+    restart: "no"
+    ports:
+      - "127.0.0.1:8082:8082"
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_KEY: ${APP_KEY:?Run scripts/setup.php}
+      APP_URL: ${APP_URL:?Set the approved HTTPS origin}
+      SESSION_SECURE_COOKIE: "true"
+      DB_DATABASE: /var/marketdesk/database.sqlite
+      ATLAS_ORIGIN: https://atlas.truapi.dev
+      ATLAS_API_KEY: ${ATLAS_API_KEY:?Set the Atlas merchant key}
+      MARKETDESK_ADMIN_TOKEN: ${MARKETDESK_ADMIN_TOKEN:?Run scripts/setup.php}
+    volumes:
+      - ledger:/var/marketdesk
+      - runtime:/app/storage
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=8m,uid=10002,gid=10002,mode=1777
+      - /app/bootstrap/cache:rw,noexec,nosuid,size=4m,uid=10002,gid=10002,mode=0750
+      - /config:rw,noexec,nosuid,size=4m,uid=10002,gid=10002,mode=0750
+      - /data:rw,noexec,nosuid,size=4m,uid=10002,gid=10002,mode=0750
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: "0.10"
+    cpu_shares: 128
+    mem_limit: 128m
+    memswap_limit: 128m
+    pids_limit: 64
+    logging:
+      driver: local
+      options:
+        max-size: "1m"
+        max-file: "2"
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:8082/up') === false ? 1 : 0);"]
+      interval: 45s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
+volumes:
+  ledger: {}
+  runtime: {}

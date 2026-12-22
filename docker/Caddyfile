@@ -1,0 +1,14 @@
+{
+    admin off
+    auto_https off
+    frankenphp {
+        num_threads 1
+        max_threads 1
+        max_wait_time 10s
+    }
+}
+:8082 {
+    root * /app/public
+    encode gzip
+    php_server
+}
