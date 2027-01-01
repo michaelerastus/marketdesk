@@ -28,7 +28,7 @@ final class PaymentGateway
             ->post('https://atlas.truapi.dev/v1/charges', [
                 'amount' => $amount,
                 'currency' => $currency,
-                'order_id' => $orderId,
+                "reference" => $orderId, 'order_id' => $orderId,
             ]);
     }
 
